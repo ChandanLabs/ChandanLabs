@@ -38,12 +38,14 @@ def pill(draw, x, y, text, color, font, pad=24, height=30):
     draw.text((x, y), text, font=font, fill=WHITE, anchor="mm")
 
 
-def make_frame(index):
+def make_background():
+    """Render the non-animated background once and reuse it for every frame."""
     img = Image.new("RGB", (W, H))
     px = img.load()
     for y in range(H):
+        row_t = y/H*0.42
         for x in range(W):
-            t = min(1.0, max(0.0, x/W*0.58 + y/H*0.42))
+            t = min(1.0, max(0.0, x/W*0.58 + row_t))
             px[x, y] = mix(NAVY1, NAVY2, t)
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -60,6 +62,16 @@ def make_frame(index):
                         outline=(76, 111, 153, 190), width=2)
     d.line((34, 80, 34, 38, 76, 38), fill=CYAN+(220,), width=3)
     d.line((W-76, 38, W-34, 38, W-34, 80), fill=VIOLET+(220,), width=3)
+    return img
+
+
+BACKGROUND = make_background()
+
+
+def make_frame(index):
+    # Copy a pre-rendered static background; only the orbit/pulse changes per frame.
+    img = BACKGROUND.copy()
+    d = ImageDraw.Draw(img, "RGBA")
 
     d.rounded_rectangle((70, 58, 390, 99), radius=20,
                         fill=(17, 39, 50, 245), outline=CYAN+(125,), width=1)
