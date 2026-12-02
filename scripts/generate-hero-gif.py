@@ -4,7 +4,7 @@ from pathlib import Path
 import math
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-W, H, FRAMES = 1280, 540, 24
+W, H, FRAMES = 1280, 540, 120
 OUTPUT = Path("hero.gif")
 REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -132,7 +132,7 @@ def main():
     frames = [frame.quantize(palette=common_palette, dither=Image.Dither.NONE)
               for frame in rendered]
     frames[0].save(OUTPUT, save_all=True, append_images=frames[1:],
-                   duration=120, loop=0, optimize=True, disposal=1)
+                   duration=500, loop=0, optimize=True, disposal=1)
     print(f"Generated {OUTPUT}: {FRAMES} frames, {OUTPUT.stat().st_size} bytes")
 
 
