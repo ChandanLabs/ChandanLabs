@@ -10,12 +10,14 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
 from math import ceil, cos, pi, sin
 from pathlib import Path
 
@@ -23,7 +25,6 @@ USERNAME = os.environ.get("GITHUB_USERNAME", "ChandanLabs")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 OUTPUT = Path("contribution-analytics.svg")
 API = "https://api.github.com"
-GRAPHQL = "https://api.github.com/graphql"
 
 BG = "#07101f"
 PANEL = "#0b1629"
@@ -45,8 +46,6 @@ def api_request(url: str, payload: dict | None = None):
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "ChandanLabs-contribution-dashboard",
     }
-    if TOKEN:
-        headers["Authorization"] = "Bearer " + TOKEN
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -62,76 +61,176 @@ def api_request(url: str, payload: dict | None = None):
         raise RuntimeError(f"Could not reach GitHub API: {exc}") from exc
 
 
-def graphql_contributions(start: date, end: date) -> dict:
-    query = """
-    query($login: String!, $from: DateTime!, $to: DateTime!) {
-      user(login: $login) {
-        contributionsCollection(from: $from, to: $to) {
-          totalCommitContributions
-          totalIssueContributions
-          totalPullRequestContributions
-          totalPullRequestReviewContributions
-          totalRepositoryContributions
-          contributionCalendar {
-            totalContributions
-            weeks {
-              contributionDays {
-                date
-                contributionCount
-              }
-            }
-          }
-        }
-      }
-    }
-    """
-    start_dt = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
-    end_dt = datetime.combine(end, datetime.max.time(), tzinfo=timezone.utc)
-    result = api_request(GRAPHQL, {
-        "query": query,
-        "variables": {
-            "login": USERNAME,
-            "from": start_dt.isoformat(),
-            "to": end_dt.isoformat(),
+class CalendarParser(HTMLParser):
+    """Extract public contribution counts from GitHub's public calendar HTML."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.entries = []
+        self.current_date = None
+        self.current_attrs = {}
+        self.fragments = []
+
+    def _finish(self):
+        if not self.current_date:
+            return
+        values = list(self.current_attrs.values()) + self.fragments
+        combined = " ".join(values)
+        explicit = self.current_attrs.get("data-count")
+        count = int(explicit) if explicit and explicit.isdigit() else None
+        if count is None:
+            match = re.search(r"\b([\d,]+)\s+contributions?\b", combined, re.IGNORECASE)
+            if match:
+                count = int(match.group(1).replace(",", ""))
+            elif re.search(r"\bno contributions?\b", combined, re.IGNORECASE):
+                count = 0
+        if count is not None:
+            self.entries.append((self.current_date, count))
+        self.current_date = None
+        self.current_attrs = {}
+        self.fragments = []
+
+    def handle_starttag(self, tag, attrs):
+        values = {key: value or "" for key, value in attrs}
+        if "data-date" in values:
+            self._finish()
+            candidate = values["data-date"]
+            try:
+                date.fromisoformat(candidate)
+            except ValueError:
+                return
+            self.current_date = candidate
+            self.current_attrs = values
+            self.fragments = []
+        elif self.current_date:
+            for key in ("aria-label", "title", "data-count"):
+                if values.get(key):
+                    self.fragments.append(values[key])
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if "data-date" in {key for key, _ in attrs}:
+            self._finish()
+
+    def handle_data(self, data):
+        if self.current_date and data.strip():
+            self.fragments.append(data.strip())
+
+    def close(self):
+        super().close()
+        self._finish()
+
+
+def public_contribution_calendar(start: date, end: date) -> dict[str, int]:
+    query = urllib.parse.urlencode({"from": start.isoformat(), "to": end.isoformat()})
+    url = f"https://github.com/users/{urllib.parse.quote(USERNAME)}/contributions?{query}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "text/html",
+            "User-Agent": "Mozilla/5.0 (compatible; ChandanLabsContributionDashboard/1.0)",
         },
-    })
-    if result.get("errors"):
-        messages = "; ".join(str(item.get("message", "GraphQL error")) for item in result["errors"])
-        raise RuntimeError("GitHub contribution query failed: " + messages)
-    user = (result.get("data") or {}).get("user")
-    if not user:
-        raise RuntimeError(f"GitHub user '{USERNAME}' was not returned by GraphQL.")
-    return user["contributionsCollection"]
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            page = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Could not read public contribution calendar (HTTP {exc.code}).") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach the public contribution calendar: {exc}") from exc
+
+    parser = CalendarParser()
+    parser.feed(page)
+    parser.close()
+    counts = {
+        day: count
+        for day, count in parser.entries
+        if start.isoformat() <= day <= end.isoformat()
+    }
+    if len(counts) < 100:
+        raise RuntimeError(
+            "GitHub's public contribution calendar could not be parsed reliably "
+            f"(only {len(counts)} daily values found). The previous dashboard is left unchanged."
+        )
+    return counts
 
 
 def public_repositories() -> list[dict]:
-    url = f"{API}/users/{urllib.parse.quote(USERNAME)}/repos?type=owner&per_page=100&sort=updated"
-    repos = api_request(url)
-    # The workflow token intentionally has no read:user scope. Still filter the
-    # response explicitly to ensure private entries can never enter this chart.
-    return [
-        repo for repo in repos
-        if not repo.get("private", True)
-        and (repo.get("owner") or {}).get("login", "").lower() == USERNAME.lower()
-    ]
+    repos = []
+    for page in range(1, 11):
+        url = (
+            f"{API}/users/{urllib.parse.quote(USERNAME)}/repos"
+            f"?type=owner&per_page=100&page={page}&sort=updated"
+        )
+        batch = api_request(url)
+        repos.extend(
+            repo for repo in batch
+            if not repo.get("private", True)
+            and (repo.get("owner") or {}).get("login", "").lower() == USERNAME.lower()
+        )
+        if len(batch) < 100:
+            break
+    return repos
 
 
-def aggregate_languages(repos: list[dict]) -> dict[str, int]:
+def public_event_breakdown() -> dict:
+    """Aggregate recent public events (GitHub exposes at most 300 / 90 days)."""
+    result = {
+        "commits": 0,
+        "issues": 0,
+        "pull_requests": 0,
+        "reviews": 0,
+        "active_repositories": set(),
+    }
+    cutoff = datetime.now(timezone.utc) - timedelta(days=90)
+
+    for page in range(1, 4):
+        url = f"{API}/users/{urllib.parse.quote(USERNAME)}/events/public?per_page=100&page={page}"
+        events = api_request(url)
+        if not events:
+            break
+        reached_cutoff = False
+        for event in events:
+            created = event.get("created_at")
+            if not created:
+                continue
+            event_time = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            if event_time < cutoff:
+                reached_cutoff = True
+                continue
+            repo_name = (event.get("repo") or {}).get("name")
+            if repo_name:
+                result["active_repositories"].add(repo_name)
+            event_type = event.get("type")
+            payload = event.get("payload") or {}
+            if event_type == "PushEvent":
+                result["commits"] += len(payload.get("commits") or [])
+            elif event_type == "IssuesEvent":
+                result["issues"] += 1
+            elif event_type == "PullRequestEvent":
+                result["pull_requests"] += 1
+            elif event_type == "PullRequestReviewEvent":
+                result["reviews"] += 1
+        if reached_cutoff or len(events) < 100:
+            break
+
+    result["active_repositories"] = len(result["active_repositories"])
+    return result
+
+
+
+def aggregate_languages(repos: list[dict], limit: int = 36) -> dict[str, int]:
     totals: dict[str, int] = defaultdict(int)
-    # Excluding forks avoids counting copied upstream code as the account's
-    # language mix. The repository count and star/fork cards still cover all
-    # public repositories owned by the account.
-    for repo in repos:
-        if repo.get("fork") or repo.get("archived"):
-            continue
-        full_name = repo.get("full_name")
-        if not full_name:
-            continue
-        language_data = api_request(f"{API}/repos/{full_name}/languages")
+    # Language endpoints are queried for the 36 most recently updated
+    # non-fork, non-archived public repositories to stay within API limits.
+    candidates = [
+        repo for repo in repos
+        if not repo.get("fork") and not repo.get("archived") and repo.get("full_name")
+    ][:limit]
+    for repo in candidates:
+        language_data = api_request(f"{API}/repos/{repo['full_name']}/languages")
         for language, byte_count in language_data.items():
             totals[language] += int(byte_count or 0)
     return dict(totals)
-
 
 def month_key(day: date) -> str:
     return f"{day.year:04d}-{day.month:02d}"
@@ -242,17 +341,17 @@ def make_month_chart(labels: list[str], values: list[int], total: int) -> str:
     return "".join(out)
 
 
-def make_radar(collection: dict) -> str:
+def make_radar(activity: dict) -> str:
     keys = [
-        ("Commit", int(collection.get("totalCommitContributions", 0))),
-        ("Issue", int(collection.get("totalIssueContributions", 0))),
-        ("Pull request", int(collection.get("totalPullRequestContributions", 0))),
-        ("Review", int(collection.get("totalPullRequestReviewContributions", 0))),
-        ("Repo", int(collection.get("totalRepositoryContributions", 0))),
+        ("Commits", int(activity.get("commits", 0))),
+        ("Issues", int(activity.get("issues", 0))),
+        ("Pull requests", int(activity.get("pull_requests", 0))),
+        ("Reviews", int(activity.get("reviews", 0))),
+        ("Active repos", int(activity.get("active_repositories", 0))),
     ]
     cx, cy, radius = 1170, 366, 132
     max_value = max([value for _, value in keys] + [1])
-    out = [rounded_panel(946, 145, 456, 432, "Activity breakdown")]
+    out = [rounded_panel(946, 145, 456, 432, "Recent public activity")]
     angles = [-pi/2 + index * 2*pi/len(keys) for index in range(len(keys))]
 
     for level in range(1, 6):
@@ -278,15 +377,14 @@ def make_radar(collection: dict) -> str:
             anchor = "start"
         elif cos(angle) < -.35:
             anchor = "end"
-        out.append(text(lx, ly - 4, label, 13, WHITE, 600, anchor))
+        out.append(text(lx, ly - 4, label, 12, WHITE, 600, anchor))
         out.append(text(lx, ly + 15, fmt(value), 11, MUTED, 500, anchor))
     out.append(f'<polygon points="{" ".join(value_points)}" fill="{CYAN}" fill-opacity=".22" stroke="{CYAN}" stroke-width="3" stroke-linejoin="round"/>')
     for point in value_points:
         x, y = map(float, point.split(","))
         out.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{MINT}" stroke="{PANEL}" stroke-width="1.5"/>')
-    out.append(text(1170, 555, "Public contribution categories • trailing 365 days", 11, MUTED, 400, "middle"))
+    out.append(text(1170, 555, "Recent 90-day public events • limited to GitHub's recent-event window", 10, MUTED, 400, "middle"))
     return "".join(out)
-
 
 def make_donut(language_bytes: dict[str, int]) -> str:
     rows, total = top_language_rows(language_bytes)
@@ -320,7 +418,7 @@ def make_donut(language_bytes: dict[str, int]) -> str:
         out.append(f'<rect x="{row_x}" y="{y-12}" width="13" height="13" rx="4" fill="{color}"/>')
         out.append(text(row_x + 24, y, language, 14, WHITE, 600))
         out.append(text(626, y, f"{percent:.1f}%", 13, MUTED, 500, "end"))
-    out.append(text(68, 837, "Aggregated from public, non-fork repositories", 11, MUTED, 400))
+    out.append(text(68, 837, "Language bytes from up to 36 recently updated public non-fork repositories", 11, MUTED, 400))
     return "".join(out)
 
 
@@ -340,16 +438,14 @@ def make_stat_cards(repos: list[dict]) -> str:
         out.append(text(x+102.5, 710, symbol, 28, color, 700, "middle"))
         out.append(text(x+102.5, 757, fmt(value), 30, WHITE, 800, "middle"))
         out.append(text(x+102.5, 786, label, 13, MUTED, 600, "middle"))
-    out.append(text(715, 837, "Counts are calculated across public repositories owned by this account", 11, MUTED, 400))
+    out.append(text(715, 837, "Repository totals include all public repositories owned by this account", 11, MUTED, 400))
     return "".join(out)
 
 
 def render_dashboard(collection: dict, repos: list[dict], languages: dict[str, int],
-                     start: date, end: date) -> str:
+                     start: date, end: date, activity: dict, updated_at: str, period: str) -> str:
     labels, monthly = monthly_counts(collection, start, end)
     total = int(collection["contributionCalendar"]["totalContributions"])
-    updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    period = f"{start.isoformat()} — {end.isoformat()}"
 
     pieces = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -370,10 +466,10 @@ def render_dashboard(collection: dict, repos: list[dict], languages: dict[str, i
         f'<rect x="1005" y="40" width="363" height="48" rx="24" fill="{PANEL_ALT}" stroke="{GRID}"/>',
         text(1186, 69, period, 14, MUTED, 600, "middle"),
         make_month_chart(labels, monthly, total),
-        make_radar(collection),
+        make_radar(activity),
         make_donut(languages),
         make_stat_cards(repos),
-        text(56, 878, "SOURCE: GITHUB PUBLIC CONTRIBUTION CALENDAR + PUBLIC REPOSITORIES", 10, MUTED, 600, extra='letter-spacing="1.3"'),
+        text(56, 878, "SOURCE: PUBLIC CONTRIBUTION CALENDAR + PUBLIC REPOSITORIES", 10, MUTED, 600, extra='letter-spacing="1.3"'),
         text(1380, 878, "UPDATED " + updated, 10, MUTED, 600, "end"),
         '</svg>',
     ]
@@ -381,26 +477,52 @@ def render_dashboard(collection: dict, repos: list[dict], languages: dict[str, i
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("GITHUB_TOKEN is required to fetch public contribution statistics.")
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=364)
     print(f"Fetching public GitHub activity for {USERNAME}: {start} to {end}")
 
-    collection = graphql_contributions(start, end)
+    daily = public_contribution_calendar(start, end)
     repos = public_repositories()
     languages = aggregate_languages(repos)
-    svg = render_dashboard(collection, repos, languages, start, end)
+    activity = public_event_breakdown()
 
-    OUTPUT.write_text(svg, encoding="utf-8")
+    class CollectionShim(dict):
+        pass
+
+    calendar_total = sum(daily.values())
+    collection = {
+        "contributionCalendar": {
+            "totalContributions": calendar_total,
+            "weeks": [
+                {"contributionDays": [
+                    {"date": day, "contributionCount": count}
+                    for day, count in daily.items()
+                ]}
+            ],
+        }
+    }
+    # The monthly chart and header total are derived directly from the same
+    # public per-day contribution calendar.
+    labels, monthly = monthly_counts(collection, start, end)
+    updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    period = f"{start.isoformat()} — {end.isoformat()}"
+
+    # Render uses values computed above; the output file is replaced only after
+    # every API request and parsing step has succeeded.
+    dashboard = render_dashboard(
+        collection, repos, languages, start, end, activity=activity,
+        updated_at=updated, period=period
+    )
+    temp = OUTPUT.with_suffix(".tmp")
+    temp.write_text(dashboard, encoding="utf-8")
+    temp.replace(OUTPUT)
     print(
         "Dashboard generated:",
-        f"{len(svg):,} SVG characters,",
-        f"{collection['contributionCalendar']['totalContributions']:,} public contributions,",
+        f"{len(dashboard):,} SVG characters,",
+        f"{calendar_total:,} public contributions,",
         f"{len(repos):,} public repositories,",
         f"{len(languages):,} detected languages."
     )
-
 
 if __name__ == "__main__":
     try:
