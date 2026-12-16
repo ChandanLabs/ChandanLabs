@@ -312,8 +312,7 @@ def top_language_rows(language_bytes: dict[str, int], limit: int = 5):
     preferred = [item for item in nonzero if item[0] in priority]
     remaining = [item for item in nonzero if item[0] not in priority]
     leaders = (preferred + remaining)[:limit]
-    other = sum(count for _, count in nonzero if (next((i for i, pair in enumerate(preferred + remaining) if pair[0] == _), limit) >= limit))
-    # Recompute the remainder by language name to avoid changing source values.
+    # Keep the remainder aggregated without changing source values.
     shown_names = {name for name, _ in leaders}
     other = sum(count for name, count in nonzero if name not in shown_names)
     rows = leaders[:]
