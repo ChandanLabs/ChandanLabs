@@ -69,13 +69,15 @@ Worked on web development features, API integration, database-backed functionali
 **B.Tech — Computer Science & Engineering**  
 Aditya University, India · **2023–2027**
 
-## 🌃 Contribution city
+## 📊 Contribution analytics
 
-*The city regenerates through GitHub Actions.*
+*An automatically refreshed view of public GitHub contributions, activity trends, language mix and repository footprint.*
 
 <div align="center">
-<img src="./profile-3d-contrib/profile-night-view.svg" alt="3D GitHub contribution city" width="100%"/>
+<img src="./contribution-analytics.svg?v=1" alt="Live GitHub contribution analytics dashboard" width="100%"/>
 </div>
+
+<sub>Contribution calendar: trailing 365 days. Recent activity breakdown: latest public GitHub events available. Language mix: aggregated from up to 36 recently updated public non-fork repositories. Repository totals: all public repositories owned by this account.</sub>
 
 ## 🤝 Connect
 
