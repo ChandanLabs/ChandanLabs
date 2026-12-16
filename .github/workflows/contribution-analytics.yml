@@ -1,0 +1,63 @@
+name: Contribution analytics dashboard
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/contribution-dashboard.py"
+      - ".github/workflows/contribution-analytics.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: contribution-analytics
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out profile repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate live public GitHub analytics
+        env:
+          GITHUB_USERNAME: \${{ github.repository_owner }}
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/contribution-dashboard.py
+
+      - name: Commit dashboard SVG
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add contribution-analytics.svg
+          if git diff --cached --quiet; then
+            echo "Contribution dashboard is already up to date."
+            exit 0
+          fi
+          git commit -m "chore: refresh contribution analytics dashboard"
+
+          # Retry safely if the other profile workflows push at the same time.
+          for attempt in 1 2 3 4; do
+            git fetch origin main
+            git rebase origin/main
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push attempt \${attempt} failed; retrying after refreshing main."
+            sleep 3
+          done
+          echo "Could not publish contribution dashboard after four attempts."
+          exit 1
