@@ -305,9 +305,17 @@ def monthly_counts(collection: dict, start: date, end: date) -> tuple[list[str],
 
 def top_language_rows(language_bytes: dict[str, int], limit: int = 5):
     nonzero = [(name, count) for name, count in language_bytes.items() if count > 0]
-    nonzero.sort(key=lambda item: item[1], reverse=True)
-    leaders = nonzero[:limit]
-    other = sum(count for _, count in nonzero[limit:])
+    priority = {"Java": 0, "JavaScript": 1, "Python": 2}
+    nonzero.sort(key=lambda item: (priority.get(item[0], 3), -item[1], item[0].lower()))
+
+    # Keep the requested language order while retaining real byte totals.
+    preferred = [item for item in nonzero if item[0] in priority]
+    remaining = [item for item in nonzero if item[0] not in priority]
+    leaders = (preferred + remaining)[:limit]
+    other = sum(count for _, count in nonzero if (next((i for i, pair in enumerate(preferred + remaining) if pair[0] == _), limit) >= limit))
+    # Recompute the remainder by language name to avoid changing source values.
+    shown_names = {name for name, _ in leaders}
+    other = sum(count for name, count in nonzero if name not in shown_names)
     rows = leaders[:]
     if other > 0:
         rows.append(("Other", other))
