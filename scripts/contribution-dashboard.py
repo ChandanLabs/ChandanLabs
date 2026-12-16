@@ -470,7 +470,7 @@ def render_dashboard(collection: dict, repos: list[dict], languages: dict[str, i
         make_donut(languages),
         make_stat_cards(repos),
         text(56, 878, "SOURCE: PUBLIC CONTRIBUTION CALENDAR + PUBLIC REPOSITORIES", 10, MUTED, 600, extra='letter-spacing="1.3"'),
-        text(1380, 878, "UPDATED " + updated, 10, MUTED, 600, "end"),
+        text(1380, 878, "UPDATED " + updated_at, 10, MUTED, 600, "end"),
         '</svg>',
     ]
     return "\n".join(pieces)
@@ -486,9 +486,6 @@ def main():
     languages = aggregate_languages(repos)
     activity = public_event_breakdown()
 
-    class CollectionShim(dict):
-        pass
-
     calendar_total = sum(daily.values())
     collection = {
         "contributionCalendar": {
@@ -503,7 +500,6 @@ def main():
     }
     # The monthly chart and header total are derived directly from the same
     # public per-day contribution calendar.
-    labels, monthly = monthly_counts(collection, start, end)
     updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     period = f"{start.isoformat()} — {end.isoformat()}"
 
