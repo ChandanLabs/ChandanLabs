@@ -34,8 +34,8 @@ jobs:
 
       - name: Generate live public GitHub analytics
         env:
-          GITHUB_USERNAME: \${{ github.repository_owner }}
-          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          GITHUB_USERNAME: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/contribution-dashboard.py
 
       - name: Commit dashboard SVG
