@@ -65,34 +65,33 @@ class CalendarParser(HTMLParser):
     """Extract public contribution counts from GitHub's public calendar HTML."""
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.entries = []
+        self.entries_raw = []
         self.current_date = None
         self.current_attrs = {}
-        self.fragments = []
+        self.current_fragments = []
+        self.tooltips = {}
+        self.active_tooltip_key = None
+        self.active_tooltip_parts = []
 
-    def _finish(self):
-        if not self.current_date:
-            return
-        values = list(self.current_attrs.values()) + self.fragments
-        combined = " ".join(values)
-        explicit = self.current_attrs.get("data-count")
-        count = int(explicit) if explicit and explicit.isdigit() else None
-        if count is None:
-            match = re.search(r"\b([\d,]+)\s+contributions?\b", combined, re.IGNORECASE)
-            if match:
-                count = int(match.group(1).replace(",", ""))
-            elif re.search(r"\bno contributions?\b", combined, re.IGNORECASE):
-                count = 0
-        if count is not None:
-            self.entries.append((self.current_date, count))
+    def _finish_day(self):
+        if self.current_date:
+            self.entries_raw.append((
+                self.current_date,
+                self.current_attrs.copy(),
+                " ".join(self.current_fragments),
+            ))
         self.current_date = None
         self.current_attrs = {}
-        self.fragments = []
+        self.current_fragments = []
 
     def handle_starttag(self, tag, attrs):
         values = {key: value or "" for key, value in attrs}
+        if tag.lower() == "tool-tip":
+            self.active_tooltip_key = values.get("for") or values.get("id") or None
+            self.active_tooltip_parts = []
+
         if "data-date" in values:
-            self._finish()
+            self._finish_day()
             candidate = values["data-date"]
             try:
                 date.fromisoformat(candidate)
@@ -100,25 +99,68 @@ class CalendarParser(HTMLParser):
                 return
             self.current_date = candidate
             self.current_attrs = values
-            self.fragments = []
+            self.current_fragments = []
         elif self.current_date:
             for key in ("aria-label", "title", "data-count"):
                 if values.get(key):
-                    self.fragments.append(values[key])
+                    self.current_fragments.append(values[key])
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-        if "data-date" in {key for key, _ in attrs}:
-            self._finish()
+        values = {key: value or "" for key, value in attrs}
+        if tag.lower() == "tool-tip":
+            self._finish_tooltip()
+        if "data-date" in values:
+            self._finish_day()
+
+    def _finish_tooltip(self):
+        if self.active_tooltip_key:
+            self.tooltips[self.active_tooltip_key] = " ".join(self.active_tooltip_parts)
+        self.active_tooltip_key = None
+        self.active_tooltip_parts = []
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "tool-tip":
+            self._finish_tooltip()
 
     def handle_data(self, data):
-        if self.current_date and data.strip():
-            self.fragments.append(data.strip())
+        if self.active_tooltip_key and data.strip():
+            self.active_tooltip_parts.append(data.strip())
+        elif self.current_date and data.strip():
+            self.current_fragments.append(data.strip())
 
     def close(self):
         super().close()
-        self._finish()
+        self._finish_day()
+        self._finish_tooltip()
 
+    @property
+    def entries(self):
+        result = []
+        for day, attrs, fragments in self.entries_raw:
+            identifier = attrs.get("id") or ""
+            described_by = attrs.get("aria-describedby") or ""
+            labels = [
+                attrs.get("aria-label", ""),
+                attrs.get("title", ""),
+                attrs.get("data-count", ""),
+                fragments,
+            ]
+            for key in (identifier, described_by):
+                if key and key in self.tooltips:
+                    labels.append(self.tooltips[key])
+            combined = " ".join(value for value in labels if value)
+            explicit = attrs.get("data-count")
+            count = int(explicit) if explicit and explicit.isdigit() else None
+            if count is None:
+                match = re.search(r"\b([\d,]+)\s+contributions?\b", combined, re.IGNORECASE)
+                if match:
+                    count = int(match.group(1).replace(",", ""))
+                elif re.search(r"\bno contributions?\b", combined, re.IGNORECASE):
+                    count = 0
+            if count is not None:
+                result.append((day, count))
+        return result
 
 def public_contribution_calendar(start: date, end: date) -> dict[str, int]:
     query = urllib.parse.urlencode({"from": start.isoformat(), "to": end.isoformat()})
@@ -383,7 +425,7 @@ def make_radar(activity: dict) -> str:
     for point in value_points:
         x, y = map(float, point.split(","))
         out.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{MINT}" stroke="{PANEL}" stroke-width="1.5"/>')
-    out.append(text(1170, 555, "Recent 90-day public events • limited to GitHub's recent-event window", 10, MUTED, 400, "middle"))
+    out.append(text(1170, 555, "Recent public events • API visibility capped at 300 events", 10, MUTED, 400, "middle"))
     return "".join(out)
 
 def make_donut(language_bytes: dict[str, int]) -> str:
