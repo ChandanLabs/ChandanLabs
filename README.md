@@ -8,13 +8,13 @@
 
 <br/><br/>
 
-<img src="./stack.svg?v=2" alt="Continuously rotating technology orbit" width="100%"/>
+<img src="./stack-id.svg?v=1" alt="Slow rotating Java-first technology orbit and animated developer ID card with original portrait" width="100%"/>
 
 <br/><br/>
 
-<img src="./id-dashboard.svg?v=2" alt="Student developer ID and engineering dashboard" width="100%"/>
 
-<br/><br/>
+
+<br/>
 
 </div>
 
