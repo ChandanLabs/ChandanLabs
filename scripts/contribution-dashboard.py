@@ -23,6 +23,8 @@ from pathlib import Path
 
 USERNAME = os.environ.get("GITHUB_USERNAME", "ChandanLabs")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
+PROFILE_TOKEN = os.environ.get("GH_PROFILE_TOKEN", "")
+CONTRIBUTION_SOURCE = "public contribution calendar"
 OUTPUT = Path("contribution-analytics.svg")
 API = "https://api.github.com"
 
@@ -46,6 +48,8 @@ def api_request(url: str, payload: dict | None = None):
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "ChandanLabs-contribution-dashboard",
     }
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -162,14 +166,80 @@ class CalendarParser(HTMLParser):
                 result.append((day, count))
         return result
 
+def authenticated_contribution_calendar(start: date, end: date) -> dict[str, int]:
+    """Read the signed-in user's full contribution calendar through GraphQL."""
+    global CONTRIBUTION_SOURCE
+    query = """
+    query($login: String!, $from: DateTime!, $to: DateTime!) {
+      user(login: $login) {
+        contributionsCollection(from: $from, to: $to) {
+          contributionCalendar {
+            totalContributions
+            weeks { contributionDays { date contributionCount } }
+          }
+        }
+      }
+    }
+    """
+    payload = {
+        "query": query,
+        "variables": {
+            "login": USERNAME,
+            "from": start.isoformat() + "T00:00:00Z",
+            "to": end.isoformat() + "T23:59:59Z",
+        },
+    }
+    request = urllib.request.Request(
+        "https://api.github.com/graphql",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {PROFILE_TOKEN}",
+            "User-Agent": "ChandanLabs-contribution-dashboard",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:1000]
+        raise RuntimeError(f"Authenticated contribution GraphQL request failed (HTTP {exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach GitHub GraphQL API: {exc}") from exc
+
+    if body.get("errors"):
+        raise RuntimeError("GitHub GraphQL error: " + json.dumps(body["errors"])[:1200])
+    user = (body.get("data") or {}).get("user")
+    if not user:
+        raise RuntimeError(f"GitHub could not find {USERNAME!r}; GH_PROFILE_TOKEN must belong to the profile account.")
+    calendar = (user.get("contributionsCollection") or {}).get("contributionCalendar") or {}
+    counts = {}
+    for week in calendar.get("weeks", []):
+        for item in week.get("contributionDays", []):
+            day = item.get("date")
+            if day and start.isoformat() <= day <= end.isoformat():
+                counts[day] = int(item.get("contributionCount", 0))
+    if len(counts) < 300:
+        raise RuntimeError(f"GitHub GraphQL returned an incomplete contribution calendar ({len(counts)} days).")
+    CONTRIBUTION_SOURCE = "GitHub profile calendar (authenticated)"
+    print(f"Authenticated profile calendar: {int(calendar.get('totalContributions', sum(counts.values()))):,} contributions.")
+    return counts
+
+
 def public_contribution_calendar(start: date, end: date) -> dict[str, int]:
+    """Prefer the authenticated profile calendar; fall back to public-only data."""
+    global CONTRIBUTION_SOURCE
+    if PROFILE_TOKEN:
+        return authenticated_contribution_calendar(start, end)
+
     query = urllib.parse.urlencode({"from": start.isoformat(), "to": end.isoformat()})
     url = f"https://github.com/users/{urllib.parse.quote(USERNAME)}/contributions?{query}"
     request = urllib.request.Request(
         url,
         headers={
             "Accept": "text/html",
-            "User-Agent": "Mozilla/5.0 (compatible; ChandanLabsContributionDashboard/1.0)",
+            "User-Agent": "Mozilla/5.0 (compatible; ChandanLabsContributionDashboard/2.0)",
         },
     )
     try:
@@ -184,15 +254,15 @@ def public_contribution_calendar(start: date, end: date) -> dict[str, int]:
     parser.feed(page)
     parser.close()
     counts = {
-        day: count
-        for day, count in parser.entries
+        day: count for day, count in parser.entries
         if start.isoformat() <= day <= end.isoformat()
     }
-    if len(counts) < 100:
+    if len(counts) < 300:
         raise RuntimeError(
             "GitHub's public contribution calendar could not be parsed reliably "
-            f"(only {len(counts)} daily values found). The previous dashboard is left unchanged."
+            f"(only {len(counts)} daily values found). Previous dashboard left unchanged."
         )
+    CONTRIBUTION_SOURCE = "public contribution calendar (private contributions excluded)"
     return counts
 
 
@@ -386,7 +456,7 @@ def make_month_chart(labels: list[str], values: list[int], total: int) -> str:
         tag_y = max(plot_y + 18, py - 35)
         out.append(f'<rect x="{px-34:.1f}" y="{tag_y-21:.1f}" width="68" height="28" rx="9" fill="#102d48" stroke="{CYAN}"/>')
         out.append(text(px, tag_y - 2, fmt(pv), 14, WHITE, 700, "middle"))
-    out.append(text(105, 555, "Contributions by month • trailing 365 days • public activity only", 12, MUTED, 400))
+    out.append(text(105, 555, "Contributions by month • trailing 365 days • GitHub contribution calendar", 12, MUTED, 400))
     return "".join(out)
 
 
@@ -511,14 +581,14 @@ def render_dashboard(collection: dict, repos: list[dict], languages: dict[str, i
         f'<rect x="18" y="18" width="1404" height="864" rx="26" fill="none" stroke="{GRID}" stroke-width="1.5"/>',
         f'<path d="M42 118 H1398" stroke="{GRID}" stroke-width="1"/>',
         text(56, 65, "Contribution analytics", 32, WHITE, 800),
-        text(57, 96, f"@{USERNAME}  •  PUBLIC GITHUB ACTIVITY", 12, CYAN, 700, extra='letter-spacing="2"'),
+        text(57, 96, f"@{USERNAME}  •  {CONTRIBUTION_SOURCE.upper()}", 12, CYAN, 700, extra='letter-spacing="2"'),
         f'<rect x="1005" y="40" width="363" height="48" rx="24" fill="{PANEL_ALT}" stroke="{GRID}"/>',
         text(1186, 69, period, 14, MUTED, 600, "middle"),
         make_month_chart(labels, monthly, total),
         make_radar(activity),
         make_donut(languages),
         make_stat_cards(repos),
-        text(56, 878, "SOURCE: PUBLIC CONTRIBUTION CALENDAR + PUBLIC REPOSITORIES", 10, MUTED, 600, extra='letter-spacing="1.3"'),
+        text(56, 878, "SOURCE: " + CONTRIBUTION_SOURCE.upper() + " + PUBLIC REPOSITORIES", 10, MUTED, 600, extra='letter-spacing="1.3"'),
         text(1380, 878, "UPDATED " + updated_at, 10, MUTED, 600, "end"),
         '</svg>',
     ]
