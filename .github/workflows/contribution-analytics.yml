@@ -2,7 +2,7 @@ name: Contribution analytics dashboard
 
 on:
   schedule:
-    - cron: "23 3 * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: contribution-analytics
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -36,7 +36,16 @@ jobs:
         env:
           GITHUB_USERNAME: ${{ github.repository_owner }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_PROFILE_TOKEN: ${{ secrets.GH_PROFILE_TOKEN }}
         run: python scripts/contribution-dashboard.py
+
+      - name: Explain contribution token mode
+        run: |
+          if [ -n "${{ secrets.GH_PROFILE_TOKEN }}" ]; then
+            echo "Using authenticated profile contribution calendar."
+          else
+            echo "::warning::GH_PROFILE_TOKEN is not configured; dashboard shows public contributions only."
+          fi
 
       - name: Commit dashboard SVG
         run: |
